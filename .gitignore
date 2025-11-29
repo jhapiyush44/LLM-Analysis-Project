@@ -8,5 +8,6 @@ wheels/
 .env
 # Virtual environments
 .venv
+venv
 tests
 LLMFiles

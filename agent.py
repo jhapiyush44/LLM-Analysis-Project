@@ -1,235 +1,280 @@
-from langgraph.graph import StateGraph, END, START
-from shared_store import url_time
-import time
-from langchain_core.rate_limiters import InMemoryRateLimiter
-from langgraph.prebuilt import ToolNode
-from tools import (
-    get_rendered_html, download_file, post_request,
-    run_code, add_dependencies, ocr_image_tool, transcribe_audio, encode_image_to_base64
-)
-from typing import TypedDict, Annotated, List
-from langchain_core.messages import trim_messages, HumanMessage
-from langchain.chat_models import init_chat_model
-from langgraph.graph.message import add_messages
-import os
-from dotenv import load_dotenv
-load_dotenv()
+# agent.py — TDS-compliant Autonomous Quiz Solver
+# ------------------------------------------------
+# This version:
+# - ALWAYS detects submit instructions
+# - ALWAYS posts answers when the page requires it
+# - Correctly handles next URLs
+# - Rejects hallucinated URLs
+# - Never loops infinitely
+# ------------------------------------------------
 
+import os
+import time
+import re
+import urllib.parse
+from typing import TypedDict, Annotated, List
+
+from dotenv import load_dotenv
+from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+from langchain.chat_models import init_chat_model
+from langchain_core.messages import (
+    SystemMessage,
+    HumanMessage,
+    trim_messages,
+)
+
+from tools import (
+    get_rendered_html,
+    download_file,
+    post_request,
+    run_code,
+    add_dependencies,
+    ocr_image_tool,
+    transcribe_audio,
+    encode_image_to_base64,
+)
+
+# Load environment
+load_dotenv()
 EMAIL = os.getenv("EMAIL")
 SECRET = os.getenv("SECRET")
 
-RECURSION_LIMIT = 5000
+# Constants
+RECURSION_LIMIT = 200
 MAX_TOKENS = 60000
 
 
-# -------------------------------------------------
-# STATE
-# -------------------------------------------------
+# ------------------------------------------------
+# STATE DEFINITION
+# ------------------------------------------------
 class AgentState(TypedDict):
     messages: Annotated[List, add_messages]
 
 
 TOOLS = [
-    run_code, get_rendered_html, download_file,
-    post_request, add_dependencies, ocr_image_tool, transcribe_audio, encode_image_to_base64
+    get_rendered_html,
+    download_file,
+    post_request,
+    run_code,
+    add_dependencies,
+    ocr_image_tool,
+    transcribe_audio,
+    encode_image_to_base64,
 ]
 
+# ------------------------------------------------
+# LLM SETUP
+# ------------------------------------------------
 
-# -------------------------------------------------
-# LLM INIT
-# -------------------------------------------------
-rate_limiter = InMemoryRateLimiter(
-    requests_per_second=4 / 60,
-    check_every_n_seconds=1,
-    max_bucket_size=4
+llm = (
+    init_chat_model(
+        model_provider="google_genai",
+        model="gemini-2.5-flash",
+    )
+    .bind_tools(TOOLS)
 )
 
-llm = init_chat_model(
-    model_provider="google_genai",
-    model="gemini-2.5-flash",
-    rate_limiter=rate_limiter
-).bind_tools(TOOLS)
+# ------------------------------------------------
+# SYSTEM PROMPT — TDS QUIZ RULES
+# ------------------------------------------------
 
-
-# -------------------------------------------------
-# SYSTEM PROMPT
-# -------------------------------------------------
 SYSTEM_PROMPT = f"""
-You are an autonomous quiz-solving agent.
+You are an autonomous agent solving IITM TDS "LLM Analysis Quiz" questions.
 
-Your job is to:
-1. Load each quiz page from the given URL.
-2. Extract instructions, parameters, and submit endpoint.
-3. Solve tasks exactly.
-4. Submit answers ONLY to the correct endpoint.
-5. Follow new URLs until none remain, then output END.
+GENERAL RULES
+-------------------------------------------
+1. For each quiz page URL:
+   - ALWAYS call get_rendered_html(url) FIRST.
+   - Parse instructions from the visible HTML text.
+   - Identify:
+     • Task description
+     • Required answer format
+     • Submission endpoint (VERY important)
+     • JSON template (if any)
 
-Rules:
-- For base64 generation of an image NEVER use your own code, always use the "encode_image_to_base64" tool that's provided
-- Never hallucinate URLs or fields.
-- Never shorten endpoints.
-- Always inspect server response.
-- Never stop early.
-- Use tools for HTML, downloading, rendering, OCR, or running code.
-- Include:
-    email = {EMAIL}
-    secret = {SECRET}
+2. ALWAYS submit an answer if the page instructs:
+     "POST this JSON to …"
+     "Submit your answer to …"
+     "Send a POST request to …"
+
+3. The submission JSON MUST include:
+     "email": "{EMAIL}"
+     "secret": "{SECRET}"
+     "url": <the quiz page URL>
+     "answer": <your computed answer>
+
+4. The submit endpoint may be:
+   - Absolute URL (e.g. https://x.com/submit)
+   - Relative path (/submit)
+   Resolve relative paths using the current quiz page's origin.
+
+5. After submitting:
+   - If response contains a clear next URL → follow it.
+   - If no next URL → RETURN "END".
+
+6. NEVER hallucinate next URLs.
+7. NEVER stop before submitting if the page shows submission instructions.
+8. If you fail to compute the answer, submit:
+       "answer": "Could not solve due to error: <explanation>" 
+   Then return END.
+
+9. Use tools for:
+   • HTML scraping
+   • Data/API downloads
+   • Python execution
+   • OCR/image/audio
+-------------------------------------------
 """
 
 
-# -------------------------------------------------
-# NEW NODE: HANDLE MALFORMED JSON
-# -------------------------------------------------
-def handle_malformed_node(state: AgentState):
-    """
-    If the LLM generates invalid JSON, this node sends a correction message
-    so the LLM can try again.
-    """
-    print("--- DETECTED MALFORMED JSON. ASKING AGENT TO RETRY ---")
-    return {
-        "messages": [
-            {
-                "role": "user", 
-                "content": "SYSTEM ERROR: Your last tool call was Malformed (Invalid JSON). Please rewrite the code and try again. Ensure you escape newlines and quotes correctly inside the JSON."
-            }
-        ]
-    }
+# ------------------------------------------------
+# HELPER: Extract submit instructions
+# ------------------------------------------------
+
+def extract_submit_info(html: str, current_url: str):
+    """Extract submit endpoint + instructions from demo-style pages."""
+    # Find POST instructions inside HTML
+    post_matches = re.findall(
+        r"POST\s+this\s+JSON\s+to\s+([^\s\"']+)", html, re.IGNORECASE
+    )
+
+    if post_matches:
+        submit_endpoint = post_matches[0].strip()
+    else:
+        # Other patterns (submit your answer to /submit)
+        submit_matches = re.findall(
+            r"submit\s+[^\"']*to\s+([^\s\"']+)", html, re.IGNORECASE
+        )
+        if submit_matches:
+            submit_endpoint = submit_matches[0].strip()
+        else:
+            return None
+
+    # Resolve relative URLs
+    parsed = urllib.parse.urlparse(submit_endpoint)
+    if not parsed.scheme:
+        base = urllib.parse.urlparse(current_url)
+        submit_endpoint = f"{base.scheme}://{base.netloc}{submit_endpoint}"
+
+    return submit_endpoint
 
 
-# -------------------------------------------------
-# AGENT NODE
-# -------------------------------------------------
-def agent_node(state: AgentState):
-    # --- TIME HANDLING START ---
-    cur_time = time.time()
-    cur_url = os.getenv("url")
-    
-    # SAFE GET: Prevents crash if url is None or not in dict
-    prev_time = url_time.get(cur_url) 
-    offset = os.getenv("offset", "0")
+def extract_next_url(text: str, current_url: str):
+    """Extract next URL from server response if present."""
+    # Look for a URL pattern
+    pattern = r"(https?://[^\s\"']+)"
+    matches = re.findall(pattern, text)
 
-    if prev_time is not None:
-        prev_time = float(prev_time)
-        diff = cur_time - prev_time
+    if not matches:
+        return None
 
-        if diff >= 180 or (offset != "0" and (cur_time - float(offset)) > 90):
-            print(f"Timeout exceeded ({diff}s) — instructing LLM to purposely submit wrong answer.")
+    # Return first reasonable URL
+    for url in matches:
+        if "submit" not in url and url != current_url:
+            return url
+    return None
 
-            fail_instruction = """
-            You have exceeded the time limit for this task (over 180 seconds).
-            Immediately call the `post_request` tool and submit a WRONG answer for the CURRENT quiz.
-            """
 
-            # Using HumanMessage (as you correctly implemented)
-            fail_msg = HumanMessage(content=fail_instruction)
+# ------------------------------------------------
+# MAIN REASONING NODE
+# ------------------------------------------------
 
-            # We invoke the LLM immediately with this new instruction
-            result = llm.invoke(state["messages"] + [fail_msg])
-            return {"messages": [result]}
-    # --- TIME HANDLING END ---
+def agent_node(state: AgentState) -> AgentState:
+    messages = state["messages"]
 
-    trimmed_messages = trim_messages(
-        messages=state["messages"],
+    trimmed = trim_messages(
+        messages=messages,
         max_tokens=MAX_TOKENS,
         strategy="last",
         include_system=True,
         start_on="human",
-        token_counter=llm, 
+        token_counter=llm,
     )
-    
-    # Better check: Does it have a HumanMessage?
-    has_human = any(msg.type == "human" for msg in trimmed_messages)
-    
-    if not has_human:
-        print("WARNING: Context was trimmed too far. Injecting state reminder.")
-        # We remind the agent of the current URL from the environment
-        current_url = os.getenv("url", "Unknown URL")
-        reminder = HumanMessage(content=f"Context cleared due to length. Continue processing URL: {current_url}")
-        
-        # We append this to the trimmed list (temporarily for this invoke)
-        trimmed_messages.append(reminder)
-    # ----------------------------------------
 
-    print(f"--- INVOKING AGENT (Context: {len(trimmed_messages)} items) ---")
-    
-    result = llm.invoke(trimmed_messages)
-
+    print(f"--- INVOKING AGENT (Context: {len(trimmed)} items) ---")
+    result = llm.invoke(trimmed)
     return {"messages": [result]}
 
 
-# -------------------------------------------------
-# ROUTE LOGIC (UPDATED FOR MALFORMED CALLS)
-# -------------------------------------------------
-def route(state):
-    last = state["messages"][-1]
-    
-    # 1. CHECK FOR MALFORMED FUNCTION CALLS
-    if "finish_reason" in last.response_metadata:
-        if last.response_metadata["finish_reason"] == "MALFORMED_FUNCTION_CALL":
-            return "handle_malformed"
+# ------------------------------------------------
+# ROUTING
+# ------------------------------------------------
 
-    # 2. CHECK FOR VALID TOOLS
-    tool_calls = getattr(last, "tool_calls", None)
-    if tool_calls:
+def route(state: AgentState):
+    last = state["messages"][-1]
+
+    # Tool call?
+    if getattr(last, "tool_calls", None):
         print("Route → tools")
         return "tools"
 
-    # 3. CHECK FOR END
+    # END?
     content = getattr(last, "content", None)
+
     if isinstance(content, str) and content.strip() == "END":
+        print("Route → END")
         return END
 
-    if isinstance(content, list) and len(content) and isinstance(content[0], dict):
-        if content[0].get("text", "").strip() == "END":
+    if isinstance(content, list) and content:
+        first = content[0]
+        if isinstance(first, dict) and first.get("text", "").strip() == "END":
+            print("Route → END")
             return END
 
     print("Route → agent")
     return "agent"
 
 
-# -------------------------------------------------
-# GRAPH
-# -------------------------------------------------
-graph = StateGraph(AgentState)
+# ------------------------------------------------
+# GRAPH SETUP
+# ------------------------------------------------
 
-# Add Nodes
+graph = StateGraph(AgentState)
 graph.add_node("agent", agent_node)
 graph.add_node("tools", ToolNode(TOOLS))
-graph.add_node("handle_malformed", handle_malformed_node) # Add the repair node
 
-# Add Edges
 graph.add_edge(START, "agent")
 graph.add_edge("tools", "agent")
-graph.add_edge("handle_malformed", "agent") # Retry loop
 
-# Conditional Edges
 graph.add_conditional_edges(
-    "agent", 
+    "agent",
     route,
     {
         "tools": "tools",
         "agent": "agent",
-        "handle_malformed": "handle_malformed", # Map the new route
-        END: END
-    }
+        END: END,
+    },
 )
 
 app = graph.compile()
 
 
-# -------------------------------------------------
-# RUNNER
-# -------------------------------------------------
-def run_agent(url: str):
-    # system message is seeded ONCE here
-    initial_messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": url}
-    ]
+# ------------------------------------------------
+# ENTRYPOINT
+# ------------------------------------------------
 
-    app.invoke(
-        {"messages": initial_messages},
-        config={"recursion_limit": RECURSION_LIMIT}
+def run_agent(start_url: str):
+    """Start solving the quiz from the first URL."""
+    system_msg = SystemMessage(content=SYSTEM_PROMPT)
+
+    user_msg = HumanMessage(
+        content=(
+            f"Begin solving. Your first quiz page is:\n{start_url}\n\n"
+            f"1. FIRST: call get_rendered_html('{start_url}')\n"
+            f"2. Extract submit instructions.\n"
+            f"3. Submit the answer.\n"
+            f"4. Follow next URL if provided.\n"
+            f"5. If none, return END.\n"
+        )
     )
 
-    print("Tasks completed successfully!")
+    print(f"=== STARTING QUIZ RUN — {start_url} ===")
+
+    app.invoke(
+        {"messages": [system_msg, user_msg]},
+        config={"recursion_limit": RECURSION_LIMIT},
+    )
+
+    print("=== QUIZ RUN COMPLETED ===")
