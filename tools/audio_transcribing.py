@@ -23,10 +23,11 @@ def transcribe_audio(file_path: str) -> str:
         # Convert MP3 → WAV if needed
         file_path = os.path.join("LLMFiles", file_path)
         final_path = file_path
-        if file_path.lower().endswith(".mp3"):
-            sound = AudioSegment.from_mp3(file_path)
-            final_path = file_path.replace(".mp3", ".wav")
+        if file_path.lower().endswith((".mp3", ".opus")):
+            sound = AudioSegment.from_file(file_path)
+            final_path = file_path.rsplit(".", 1)[0] + ".wav"
             sound.export(final_path, format="wav")
+
 
         # Speech recognition
         recognizer = sr.Recognizer()

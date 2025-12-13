@@ -38,6 +38,15 @@ def post_request(url: str, payload: Dict[str, Any], headers: Optional[Dict[str, 
     if isinstance(ans, str) and ans.startswith("BASE64_KEY:"):
         key = ans.split(":", 1)[1]
         payload["answer"] = BASE64_STORE[key]
+
+    # Guard: do not send empty answers
+    if payload.get("answer") in ("", None):
+        print("⚠️ Skipping POST: empty answer")
+        return {
+            "skipped": True,
+            "reason": "Empty answer not sent"
+        }
+
     headers = headers or {"Content-Type": "application/json"}
     try:
         cur_url = os.getenv("url")

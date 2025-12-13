@@ -1,29 +1,27 @@
-# agent.py — TDS-compliant Autonomous Quiz Solver
-# ------------------------------------------------
-# This version:
-# - ALWAYS detects submit instructions
-# - ALWAYS posts answers when the page requires it
-# - Correctly handles next URLs
-# - Rejects hallucinated URLs
-# - Never loops infinitely
-# ------------------------------------------------
+# agent.py — TDS-compliant Autonomous Quiz Solver (FINAL)
+# ------------------------------------------------------
 
 import os
-import time
 import re
 import urllib.parse
 from typing import TypedDict, Annotated, List
 
 from dotenv import load_dotenv
+from bs4 import BeautifulSoup
+
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
+
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import (
     SystemMessage,
     HumanMessage,
+    ToolMessage,
     trim_messages,
 )
+
+from utils.csv_solver import solve_csv_task
 
 from tools import (
     get_rendered_html,
@@ -36,18 +34,22 @@ from tools import (
     encode_image_to_base64,
 )
 
-# Load environment
+from tools.pdf_text_extractor import extract_pdf_text
+
+
+# ------------------------------------------------
+# ENV
+# ------------------------------------------------
 load_dotenv()
 EMAIL = os.getenv("EMAIL")
 SECRET = os.getenv("SECRET")
 
-# Constants
-RECURSION_LIMIT = 200
 MAX_TOKENS = 60000
+RECURSION_LIMIT = 200
 
 
 # ------------------------------------------------
-# STATE DEFINITION
+# STATE
 # ------------------------------------------------
 class AgentState(TypedDict):
     messages: Annotated[List, add_messages]
@@ -62,12 +64,13 @@ TOOLS = [
     ocr_image_tool,
     transcribe_audio,
     encode_image_to_base64,
+    extract_pdf_text,
 ]
 
-# ------------------------------------------------
-# LLM SETUP
-# ------------------------------------------------
 
+# ------------------------------------------------
+# LLM
+# ------------------------------------------------
 llm = (
     init_chat_model(
         model_provider="google_genai",
@@ -76,111 +79,56 @@ llm = (
     .bind_tools(TOOLS)
 )
 
+
 # ------------------------------------------------
-# SYSTEM PROMPT — TDS QUIZ RULES
+# SYSTEM PROMPT
 # ------------------------------------------------
+SYSTEM_PROMPT = """
+You are an autonomous agent solving IITM TDS LLM Analysis Quiz.
 
-SYSTEM_PROMPT = f"""
-You are an autonomous agent solving IITM TDS "LLM Analysis Quiz" questions.
+Hard Rules:
+- ALWAYS fetch HTML before answering
+- NEVER hallucinate URLs
+- ALWAYS follow the next URL returned by submit
+- CSV / JSON / numeric tasks MUST be exact
+- CSV tasks are deterministic: DO NOT GUESS, DO NOT USE LLM
 
-GENERAL RULES
--------------------------------------------
-1. For each quiz page URL:
-   - ALWAYS call get_rendered_html(url) FIRST.
-   - Parse instructions from the visible HTML text.
-   - Identify:
-     • Task description
-     • Required answer format
-     • Submission endpoint (VERY important)
-     • JSON template (if any)
-
-2. ALWAYS submit an answer if the page instructs:
-     "POST this JSON to …"
-     "Submit your answer to …"
-     "Send a POST request to …"
-
-3. The submission JSON MUST include:
-     "email": "{EMAIL}"
-     "secret": "{SECRET}"
-     "url": <the quiz page URL>
-     "answer": <your computed answer>
-
-4. The submit endpoint may be:
-   - Absolute URL (e.g. https://x.com/submit)
-   - Relative path (/submit)
-   Resolve relative paths using the current quiz page's origin.
-
-5. After submitting:
-   - If response contains a clear next URL → follow it.
-   - If no next URL → RETURN "END".
-
-6. NEVER hallucinate next URLs.
-7. NEVER stop before submitting if the page shows submission instructions.
-8. If you fail to compute the answer, submit:
-       "answer": "Could not solve due to error: <explanation>" 
-   Then return END.
-
-9. Use tools for:
-   • HTML scraping
-   • Data/API downloads
-   • Python execution
-   • OCR/image/audio
--------------------------------------------
+Submission payload must include:
+email, secret, url, answer
 """
 
 
 # ------------------------------------------------
-# HELPER: Extract submit instructions
+# HELPERS
 # ------------------------------------------------
+def extract_submit_url(html: str, current_url: str) -> str | None:
+    soup = BeautifulSoup(html, "html.parser")
 
-def extract_submit_info(html: str, current_url: str):
-    """Extract submit endpoint + instructions from demo-style pages."""
-    # Find POST instructions inside HTML
-    post_matches = re.findall(
-        r"POST\s+this\s+JSON\s+to\s+([^\s\"']+)", html, re.IGNORECASE
-    )
+    # Explicit submit link
+    link = soup.find("a", href=lambda x: x and "submit" in x.lower())
+    if link:
+        return urllib.parse.urljoin(current_url, link["href"])
 
-    if post_matches:
-        submit_endpoint = post_matches[0].strip()
-    else:
-        # Other patterns (submit your answer to /submit)
-        submit_matches = re.findall(
-            r"submit\s+[^\"']*to\s+([^\s\"']+)", html, re.IGNORECASE
-        )
-        if submit_matches:
-            submit_endpoint = submit_matches[0].strip()
-        else:
-            return None
+    # Regex fallback
+    m = re.search(r"(https?://[^\s\"']+/submit)", html)
+    if m:
+        return m.group(1)
 
-    # Resolve relative URLs
-    parsed = urllib.parse.urlparse(submit_endpoint)
-    if not parsed.scheme:
-        base = urllib.parse.urlparse(current_url)
-        submit_endpoint = f"{base.scheme}://{base.netloc}{submit_endpoint}"
-
-    return submit_endpoint
-
-
-def extract_next_url(text: str, current_url: str):
-    """Extract next URL from server response if present."""
-    # Look for a URL pattern
-    pattern = r"(https?://[^\s\"']+)"
-    matches = re.findall(pattern, text)
-
-    if not matches:
-        return None
-
-    # Return first reasonable URL
-    for url in matches:
-        if "submit" not in url and url != current_url:
-            return url
     return None
 
 
-# ------------------------------------------------
-# MAIN REASONING NODE
-# ------------------------------------------------
+def is_csv_page(html: str) -> bool:
+    soup = BeautifulSoup(html, "html.parser")
+    return bool(
+        soup.find("table")
+        or soup.find("pre")
+        or soup.find("a", href=lambda x: x and x.lower().endswith(".csv"))
+    )
 
+
+# ------------------------------------------------
+# AGENT NODE
+# ------------------------------------------------
 def agent_node(state: AgentState) -> AgentState:
     messages = state["messages"]
 
@@ -193,7 +141,45 @@ def agent_node(state: AgentState) -> AgentState:
         token_counter=llm,
     )
 
-    print(f"--- INVOKING AGENT (Context: {len(trimmed)} items) ---")
+    if not any(isinstance(m, HumanMessage) for m in trimmed):
+        trimmed.append(HumanMessage(content="Continue."))
+
+    last_msg = trimmed[-1]
+
+    # ------------------------------------------------
+    # HARD CSV INTERCEPT (NO LLM ALLOWED)
+    # ------------------------------------------------
+    if isinstance(last_msg.content, dict):
+        html = last_msg.content.get("html")
+        url = last_msg.content.get("url")
+
+        if html and url and is_csv_page(html):
+            submit_url = extract_submit_url(html, url)
+            if not submit_url:
+                raise RuntimeError("Submit URL not found on CSV page")
+
+            answer = solve_csv_task(html, url)
+
+            return {
+                "messages": [
+                    ToolMessage(
+                        name="post_request",
+                        content={
+                            "url": submit_url,
+                            "json": {
+                                "email": EMAIL,
+                                "secret": SECRET,
+                                "url": url,
+                                "answer": answer,
+                            },
+                        },
+                    )
+                ]
+            }
+
+    # ------------------------------------------------
+    # NORMAL LLM FLOW
+    # ------------------------------------------------
     result = llm.invoke(trimmed)
     return {"messages": [result]}
 
@@ -201,37 +187,24 @@ def agent_node(state: AgentState) -> AgentState:
 # ------------------------------------------------
 # ROUTING
 # ------------------------------------------------
-
 def route(state: AgentState):
     last = state["messages"][-1]
 
-    # Tool call?
     if getattr(last, "tool_calls", None):
-        print("Route → tools")
         return "tools"
 
-    # END?
-    content = getattr(last, "content", None)
-
+    content = getattr(last, "content", "")
     if isinstance(content, str) and content.strip() == "END":
-        print("Route → END")
         return END
 
-    if isinstance(content, list) and content:
-        first = content[0]
-        if isinstance(first, dict) and first.get("text", "").strip() == "END":
-            print("Route → END")
-            return END
-
-    print("Route → agent")
     return "agent"
 
 
 # ------------------------------------------------
-# GRAPH SETUP
+# GRAPH
 # ------------------------------------------------
-
 graph = StateGraph(AgentState)
+
 graph.add_node("agent", agent_node)
 graph.add_node("tools", ToolNode(TOOLS))
 
@@ -241,11 +214,7 @@ graph.add_edge("tools", "agent")
 graph.add_conditional_edges(
     "agent",
     route,
-    {
-        "tools": "tools",
-        "agent": "agent",
-        END: END,
-    },
+    {"tools": "tools", "agent": "agent", END: END},
 )
 
 app = graph.compile()
@@ -254,26 +223,16 @@ app = graph.compile()
 # ------------------------------------------------
 # ENTRYPOINT
 # ------------------------------------------------
-
 def run_agent(start_url: str):
-    """Start solving the quiz from the first URL."""
-    system_msg = SystemMessage(content=SYSTEM_PROMPT)
-
-    user_msg = HumanMessage(
-        content=(
-            f"Begin solving. Your first quiz page is:\n{start_url}\n\n"
-            f"1. FIRST: call get_rendered_html('{start_url}')\n"
-            f"2. Extract submit instructions.\n"
-            f"3. Submit the answer.\n"
-            f"4. Follow next URL if provided.\n"
-            f"5. If none, return END.\n"
-        )
+    system = SystemMessage(content=SYSTEM_PROMPT)
+    user = HumanMessage(
+        content=f"Start solving from {start_url}. Fetch HTML first."
     )
 
     print(f"=== STARTING QUIZ RUN — {start_url} ===")
 
     app.invoke(
-        {"messages": [system_msg, user_msg]},
+        {"messages": [system, user]},
         config={"recursion_limit": RECURSION_LIMIT},
     )
 

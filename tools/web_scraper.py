@@ -1,37 +1,44 @@
 from langchain_core.tools import tool
-from playwright.sync_api import sync_playwright
+import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 
 @tool
 def get_rendered_html(url: str) -> dict:
     """
-    Fetch and return the fully rendered HTML of a webpage.
+    Fetch and return HTML + visible text of a webpage.
+    HF-safe (requests only).
     """
+
     print("\nFetching and rendering:", url)
+
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
+        r = requests.get(url, timeout=15)
+        r.raise_for_status()
 
-            page.goto(url, wait_until="networkidle")
-            content = page.content()
+        soup = BeautifulSoup(r.text, "html.parser")
 
-            browser.close()
+        # Remove noisy tags
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
 
-            # Parse images
-            soup = BeautifulSoup(content, "html.parser")
-            imgs = [urljoin(url, img["src"]) for img in soup.find_all("img", src=True)]
-            if len(content) > 300000:
-                    print("Warning: HTML too large, truncating...")
-                    content = content[:300000] + "... [TRUNCATED DUE TO SIZE]"
-            return {
-                "html": content,
-                "images": imgs,
-                "url": url
-            }
+        visible_text = " ".join(soup.stripped_strings)
+
+        imgs = [urljoin(url, img["src"]) for img in soup.find_all("img", src=True)]
+
+        html = r.text
+        if len(html) > 300000:
+            html = html[:300000] + "... [TRUNCATED]"
+
+        return {
+            "html": html,
+            "text": visible_text,
+            "images": imgs,
+            "url": url
+        }
 
     except Exception as e:
-        return {"error": f"Error fetching/rendering page: {str(e)}"}
-
-
+        return {
+            "error": f"HTTP fetch failed: {e}",
+            "url": url
+        }
