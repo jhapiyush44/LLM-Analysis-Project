@@ -275,7 +275,7 @@ To deploy on **Hugging Face Spaces**, simply push this repository — the Docker
 ## 👨‍💻 Author
 
 **Piyush Jha** — ML Engineer  
-[GitHub](https://github.com/jhapiyush44) · [LinkedIn](linkedin.com/in/piyush-jha-3904a81a6/) · jhapiyush44@gmail.com
+[GitHub](https://github.com/jhapiyush44) · [LinkedIn](https://linkedin.com/in/piyush-jha-3904a81a6/) · jhapiyush44@gmail.com
 
 ---
 
